@@ -99,6 +99,50 @@ cmd_flash() {
     ok "flash done"
 }
 
+# Instructions-only: print step-by-step guide + warnings for unlocking the
+# bootloader on a physical Safe 7. We do NOT execute anything here — too
+# destructive for a menu option.
+cmd_unlock_bootloader_help() {
+    log ""
+    log "${c_red}╔════════════════════════════════════════════════════════════════╗${c_off}"
+    log "${c_red}║   UNLOCK BOOTLOADER — PHYSICAL DEVICE — READ ALL WARNINGS     ║${c_off}"
+    log "${c_red}╚════════════════════════════════════════════════════════════════╝${c_off}"
+    log ""
+    log "${c_red}⚠  IRREVERSIBLE${c_off}  — once unlocked, the bootloader CANNOT be re-locked."
+    log "${c_red}⚠  WIPES DEVICE${c_off}  — the unlock procedure factory-resets the Trezor;"
+    log "                   ALL keys/seeds/PINs/passphrases on it are erased."
+    log "${c_red}⚠  PERMANENT MARK${c_off} — the device will forever display 'BOOTLOADER UNLOCKED'"
+    log "                   on every boot and show a red unlocked-padlock icon."
+    log "${c_red}⚠  WARRANTY VOID${c_off} — SatoshiLabs treats unlocked devices as out of warranty."
+    log "${c_red}⚠  SECURITY RISK${c_off} — unlocked bootloader will accept ANY firmware (unsigned,"
+    log "                   custom, malicious). Do NOT store real funds on this device."
+    log "${c_red}⚠  NO RESALE${c_off}    — never sell/give away an unlocked Trezor; the next owner"
+    log "                   cannot trust the device."
+    log ""
+    log "${c_yellow}Use this ONLY on a dev device that:${c_off}"
+    log "  - has no real funds,"
+    log "  - is dedicated for testing custom firmware (e.g. your CKB build),"
+    log "  - has its seed safely backed up if you care about it (it'll be wiped)."
+    log ""
+    log "${c_dim}─────────────────────────────────────────────────────────────────${c_off}"
+    log "${c_green}Steps (run these manually — copy / paste one by one):${c_off}"
+    log ""
+    log "  ${c_dim}# 1. Go to the firmware repo${c_off}"
+    log "  cd $FIRMWARE_LOCAL"
+    log ""
+    log "  ${c_dim}# 2. Activate the python venv (provides trezorctl)${c_off}"
+    log "  source .venv/bin/activate"
+    log ""
+    log "  ${c_dim}# 3. Issue the unlock command${c_off}"
+    log "  trezorctl device unlock-bootloader"
+    log ""
+    log "${c_dim}─────────────────────────────────────────────────────────────────${c_off}"
+    log "${c_green}On the device:${c_off} confirm the prompt (hold/press as instructed)."
+    log "${c_green}After unlock:${c_off} device reboots into bootloader; flash custom firmware"
+    log "             with option 4 (flash) of this script."
+    log ""
+}
+
 cmd_make_protobuf() {
     require_paths
 
@@ -140,6 +184,7 @@ show_menu() {
     log "  ${c_green}3${c_off})  build-firmware   ${c_dim}— build for physical Safe 7 ($TREZOR_MODEL)${c_off}"
     log "  ${c_green}4${c_off})  flash            ${c_dim}— trezorctl firmware-update (confirms)${c_off}"
     log "  ${c_green}5${c_off})  make-protobuf    ${c_dim}— install protoc + make protobuf${c_off}"
+    log "  ${c_green}6${c_off})  unlock-help      ${c_dim}— how to unlock bootloader (instructions only)${c_off}"
     log "  ${c_green}0${c_off})  exit"
     log ""
 }
@@ -152,6 +197,7 @@ run_choice() {
         3) cmd_build_firmware ;;
         4) cmd_flash ;;
         5) cmd_make_protobuf ;;
+        6) cmd_unlock_bootloader_help ;;
         0|q|quit|exit) return 1 ;;
         '') ;;
         *) err "invalid choice: $choice" ;;
