@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+#
+# ckb_suite_tool.sh — personal dev helper for CKB integration across
+# trezor-firmware and trezor-suite forks.
+#
+# Lives outside both repos (in trezor-ckb-dev) so it can be versioned
+# independently of the upstream Trezor codebases. Edit the variables
+# below when moving to a different machine.
+
+set -euo pipefail
+
+# ============================================================
+# Configuration — edit these per machine
+# ============================================================
+
+# Absolute path to local trezor-firmware fork (the one with CKB changes).
+FIRMWARE_LOCAL="/home/mlinux/quantumpurse/trezor-firmware"
+
+# Absolute path to local trezor-suite checkout.
+SUITE_ROOT="/home/mlinux/quantumpurse/trezor-suite"
+
+# Protos to drop (mirrors the official protobuf-build.sh).
+UNUSED_PROTOS=(webauthn benchmark nem nostr)
+
+# ============================================================
+
+SCRIPT_NAME="$(basename "$0")"
+PROTOBUF_PKG="$SUITE_ROOT/packages/protobuf"
+PROTOBUF_SCRIPTS="$PROTOBUF_PKG/scripts"
+
+c_red=$'\033[31m'; c_green=$'\033[32m'; c_yellow=$'\033[33m'; c_dim=$'\033[2m'; c_off=$'\033[0m'
+
+log()  { printf '%b\n' "$*"; }
+ok()   { printf '%s✓%s %s\n' "$c_green" "$c_off" "$*"; }
+warn() { printf '%s!%s %s\n' "$c_yellow" "$c_off" "$*"; }
+err()  { printf '%s✗%s %s\n' "$c_red" "$c_off" "$*" >&2; }
+step() { printf '\n%s==>%s %s\n' "$c_green" "$c_off" "$*"; }
+
+require_paths() {
+    [[ -d "$FIRMWARE_LOCAL" ]] || { err "FIRMWARE_LOCAL not found: $FIRMWARE_LOCAL"; exit 1; }
+    [[ -d "$SUITE_ROOT" ]]     || { err "SUITE_ROOT not found: $SUITE_ROOT"; exit 1; }
+    [[ -d "$FIRMWARE_LOCAL/common/protob" ]] \
+        || { err "Missing $FIRMWARE_LOCAL/common/protob"; exit 1; }
+    [[ -d "$PROTOBUF_SCRIPTS" ]] \
+        || { err "Missing $PROTOBUF_SCRIPTS — is SUITE_ROOT correct?"; exit 1; }
+}
+
+# ============================================================
+# Commands
+# ============================================================
+
+# Copy .proto files from local firmware fork into the suite protobuf
+# package's build/ staging directory. No code generation here.
+cmd_sync_proto() {
+    require_paths
+
+    step "Copying .proto from $FIRMWARE_LOCAL/common/protob"
+    local build="$PROTOBUF_SCRIPTS/build"
+    rm -rf "$build"
+    mkdir -p "$build"
+    cp "$FIRMWARE_LOCAL/common/protob/"*.proto "$build/"
+
+    for name in "${UNUSED_PROTOS[@]}"; do
+        rm -f "$build/messages-$name.proto"
+    done
+    ok "Copied $(ls "$build" | wc -l) .proto files into $build"
+}
+
+# Run the vendor's protobuf build pipeline on the staged .proto files.
+# Mirrors packages/protobuf/scripts/protobuf-build.sh (lines 50–64),
+# skipping its clone+copy step because sync-proto already staged build/.
+cmd_build_proto() {
+    require_paths
+
+    local build="$PROTOBUF_SCRIPTS/build"
+    if [[ ! -d "$build" ]] || ! compgen -G "$build/*.proto" > /dev/null; then
+        err "No staged .proto files in $build — run: $SCRIPT_NAME sync-proto"
+        exit 1
+    fi
+
+    step "buf generate"
+    # Filter out harmless "Unhandled: CommaToken" warnings from typebox-codegen
+    # (spurious AST visitor noise; build is unaffected).
+    (
+        cd "$PROTOBUF_SCRIPTS"
+        PATH="$SUITE_ROOT/node_modules/.bin:$PATH" buf generate 2>&1 \
+            | grep -v "^Unhandled: CommaToken"
+    )
+
+    step "Post-processing generated files"
+    cd "$PROTOBUF_PKG"
+    perl -0777 -pi -e 's{/\*.*?\*/}{}gs; s/^\s*\n//mg' src/definitions/*.js
+    # Idempotent: only append .js to relative imports that don't already end in .js
+    perl -pi -e 's{from (["'"'"'])(\.\/[^"'"'"']+?)(?<!\.js)\1;}{from $1$2.js$1;}g' src/definitions/*.js
+
+    step "Lint + format"
+    yarn workspace @trezor/protobuf g:eslint --fix src/definitions/*
+    yarn workspace @trezor/protobuf g:prettier --write src/definitions/*
+
+    step "Moving messages-thp_types.ts → @trezor/protocol"
+    local thp_src="$PROTOBUF_PKG/src/definitions/messages-thp_types.ts"
+    local thp_dst="$SUITE_ROOT/packages/protocol/src/protocol-thp/messages/protobufTypes.ts"
+    if [[ -f "$thp_src" ]]; then
+        mv "$thp_src" "$thp_dst"
+        ok "Moved THP types"
+    else
+        warn "messages-thp_types.ts not produced — skipping move"
+    fi
+
+    step "Filtering output: keep CKB files, revert others to HEAD"
+    cd "$SUITE_ROOT"
+    local kept=0 reverted=0 removed=0
+    # Collect every file under definitions/ that was either modified or newly created.
+    local changed
+    changed=$(
+        {
+            git diff --name-only -- packages/protobuf/src/definitions/
+            git ls-files --others --exclude-standard packages/protobuf/src/definitions/
+        } | sort -u
+    )
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        case "$(basename "$f")" in
+            messages-ckb.ts|messages-ckb_pb.js|messages-ckb_pb.d.ts)
+                kept=$((kept + 1))
+                ;;
+            messages-management_pb.js|messages-management_pb.d.ts|messages_pb.js|messages_pb.d.ts)
+                # HEAD's binary fileDesc files are missing CKB additions
+                # (prior CKB commits updated .ts files only). Keep the regen so:
+                #  - messages-management_pb maps capability 28 → 'Capability_CKB'
+                #  - messages_pb maps 'MessageType_CKB*' → wire IDs 5500–5509
+                kept=$((kept + 1))
+                ;;
+            *)
+                if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
+                    git restore --source=HEAD -- "$f"
+                    reverted=$((reverted + 1))
+                else
+                    rm -f "$f"
+                    removed=$((removed + 1))
+                fi
+                ;;
+        esac
+    done <<< "$changed"
+    # Also revert the THP types file the pipeline moved into @trezor/protocol.
+    git restore --source=HEAD -- packages/protocol/src/protocol-thp/messages/protobufTypes.ts 2>/dev/null || true
+    ok "kept $kept CKB file(s), reverted $reverted, removed $removed"
+
+    ok "build-proto done. Review with: git -C $SUITE_ROOT status packages/protobuf packages/protocol"
+}
+
+# Install deps and start the desktop dev build (Electron).
+cmd_run_desktop() {
+    require_paths
+
+    step "yarn (install deps)"
+    ( cd "$SUITE_ROOT" && yarn )
+
+    # Electron's chrome-sandbox helper must be root:root 4755 on Linux,
+    # otherwise startup aborts with "SUID sandbox helper ... not configured
+    # correctly". yarn install often resets perms, so re-apply if needed.
+    step "Verifying electron chrome-sandbox permissions"
+    local sandbox="$SUITE_ROOT/node_modules/electron/dist/chrome-sandbox"
+    if [[ -f "$sandbox" ]]; then
+        local current
+        current="$(stat -c '%U:%G %a' "$sandbox")"
+        if [[ "$current" != "root:root 4755" ]]; then
+            warn "chrome-sandbox is '$current', need 'root:root 4755' — fixing (sudo)"
+            sudo chown root:root "$sandbox" && sudo chmod 4755 "$sandbox"
+            ok "fixed"
+        else
+            ok "OK (root:root 4755)"
+        fi
+    else
+        warn "chrome-sandbox not found at $sandbox"
+    fi
+
+    step "yarn suite:dev:desktop"
+    cd "$SUITE_ROOT"
+    exec yarn suite:dev:desktop
+}
+
+# ============================================================
+# Menu
+# ============================================================
+
+show_menu() {
+    log ""
+    log "${c_green}╔════════════════════════════════════════════╗${c_off}"
+    log "${c_green}║   CKB Suite Dev Tool                       ║${c_off}"
+    log "${c_green}╚════════════════════════════════════════════╝${c_off}"
+    log "  ${c_green}1${c_off})  sync-proto    ${c_dim}— copy .proto from firmware → suite${c_off}"
+    log "  ${c_green}2${c_off})  build-proto   ${c_dim}— run vendor pipeline to generate bindings${c_off}"
+    log "  ${c_green}3${c_off})  run-desktop   ${c_dim}— yarn && yarn suite:dev:desktop${c_off}"
+    log "  ${c_green}0${c_off})  exit"
+    log ""
+}
+
+run_choice() {
+    local choice="$1"
+    case "$choice" in
+        1) cmd_sync_proto ;;
+        2) cmd_build_proto ;;
+        3) cmd_run_desktop ;;
+        0|q|quit|exit) return 1 ;;
+        '') ;;
+        *) err "invalid choice: $choice" ;;
+    esac
+    return 0
+}
+
+# ============================================================
+# Dispatch
+# ============================================================
+
+main() {
+    # Non-interactive: ./ckb_suite_tool.sh 1   →  run option 1 once
+    if [[ $# -gt 0 ]]; then
+        run_choice "$1" || exit 0
+        exit 0
+    fi
+
+    # Interactive menu loop
+    while true; do
+        show_menu
+        read -r -p "Select option: " choice
+        if ! run_choice "$choice"; then
+            log "bye."
+            break
+        fi
+    done
+}
+
+main "$@"
