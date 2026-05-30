@@ -15,8 +15,6 @@ set -euo pipefail
 
 FIRMWARE_LOCAL="/home/mlinux/quantumpurse/trezor-firmware"
 TREZOR_MODEL="T3W1"
-PROTOC_VERSION="3.19.6"
-PROTOC_DIR="$HOME/protoc/$PROTOC_VERSION"
 
 # ============================================================
 
@@ -145,28 +143,10 @@ cmd_unlock_bootloader_help() {
 
 cmd_make_protobuf() {
     require_paths
-
-    # Step 1: install protoc $PROTOC_VERSION if missing
-    if [[ ! -x "$PROTOC_DIR/bin/protoc" ]]; then
-        step "Downloading protoc $PROTOC_VERSION"
-        mkdir -p "$PROTOC_DIR"
-        local zip="/tmp/protoc-$PROTOC_VERSION-linux-x86_64.zip"
-        wget -O "$zip" \
-            "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-linux-x86_64.zip"
-        unzip -o "$zip" -d "$PROTOC_DIR"
-        ok "installed: $("$PROTOC_DIR/bin/protoc" --version)"
-    else
-        ok "protoc already present: $("$PROTOC_DIR/bin/protoc" --version)"
-    fi
-
-    # Step 2: make protobuf in venv with protoc on PATH
-    step "make protobuf"
-    cd "$FIRMWARE_LOCAL"
-    [[ -f .venv/bin/activate ]] \
-        || { err ".venv not found — run build-unix first"; exit 1; }
-    # shellcheck disable=SC1091
-    source .venv/bin/activate
-    PATH="$PROTOC_DIR/bin:$PATH" make protobuf
+    # Use Trezor's official nix-shell environment which already provides protoc,
+    # mypy-protobuf, and all required Python tooling — no manual protoc install needed.
+    step "make protobuf (via Trezor nix-shell devTools)"
+    nix_run "uv sync && source .venv/bin/activate && make protobuf"
     ok "make protobuf done"
 }
 
@@ -183,7 +163,7 @@ show_menu() {
     log "  ${c_green}2${c_off})  run-emulator     ${c_dim}— start python emu.py${c_off}"
     log "  ${c_green}3${c_off})  build-firmware   ${c_dim}— build for physical Safe 7 ($TREZOR_MODEL)${c_off}"
     log "  ${c_green}4${c_off})  flash            ${c_dim}— trezorctl firmware-update (confirms)${c_off}"
-    log "  ${c_green}5${c_off})  make-protobuf    ${c_dim}— install protoc + make protobuf${c_off}"
+    log "  ${c_green}5${c_off})  make-protobuf    ${c_dim}— regenerate protobuf via Trezor nix-shell${c_off}"
     log "  ${c_green}6${c_off})  unlock-help      ${c_dim}— how to unlock bootloader (instructions only)${c_off}"
     log "  ${c_green}0${c_off})  exit"
     log ""
