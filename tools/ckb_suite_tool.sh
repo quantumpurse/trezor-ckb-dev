@@ -45,6 +45,43 @@ require_paths() {
         || { err "Missing $PROTOBUF_SCRIPTS — is SUITE_ROOT correct?"; exit 1; }
 }
 
+# Reduce a regenerated aggregator file's diff to ONLY the hunks that touch CKB,
+# reverting every other-coin change back to HEAD.
+#
+# `buf generate` rebuilds index.ts from every staged .proto, so when the firmware
+# fork is newer than the suite checkout, non-CKB messages (e.g. EthereumDefinitionAck,
+# AuthenticityProofChunk) leak into index.ts and reference symbols the per-coin
+# definition files — reverted to HEAD — do not export, breaking the type-check.
+# CKB additions are purely additive and every CKB hunk mentions "CKB", so keeping
+# only those hunks yields exactly HEAD + CKB.
+#
+# $1: repo-relative path to the file (cwd must be the suite repo root).
+keep_ckb_hunks_only() {
+    local file="$1"
+    git diff --quiet HEAD -- "$file" && return 0  # unchanged → nothing to do
+
+    local patch ckb
+    patch="$(mktemp)"; ckb="$(mktemp)"
+    git diff HEAD -- "$file" > "$patch"
+
+    # Emit the file header, then only those hunks whose body adds/removes a
+    # "CKB" line. keep is decided solely by hunk body (+/-) lines, never the
+    # @@ context hint.
+    awk '
+        function flush() { if (inhunk && keep) printf "%s", hunk }
+        /^@@/        { flush(); inhunk = 1; keep = 0; hunk = $0 "\n"; next }
+        !inhunk      { print; next }
+                     { hunk = hunk $0 "\n"; if ($0 ~ /^[+-]/ && $0 ~ /CKB/) keep = 1 }
+        END          { flush() }
+    ' "$patch" > "$ckb"
+
+    git restore --source=HEAD -- "$file"
+    if grep -q '^@@' "$ckb"; then
+        git apply "$ckb"
+    fi
+    rm -f "$patch" "$ckb"
+}
+
 # ============================================================
 # Commands
 # ============================================================
@@ -122,6 +159,11 @@ cmd_build_proto() {
         [[ -z "$f" ]] && continue
         case "$(basename "$f")" in
             messages-ckb.ts|messages-ckb_pb.js|messages-ckb_pb.d.ts)
+                kept=$((kept + 1))
+                ;;
+            index.ts)
+                # Global aggregator: keep only CKB hunks, revert other coins to HEAD.
+                keep_ckb_hunks_only "$f"
                 kept=$((kept + 1))
                 ;;
             messages-management_pb.js|messages-management_pb.d.ts|messages_pb.js|messages_pb.d.ts)
