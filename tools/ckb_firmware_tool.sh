@@ -150,6 +150,57 @@ cmd_make_protobuf() {
     ok "make protobuf done"
 }
 
+# Record/update the UI baselines in tests/ui_tests/fixtures.json for the CKB
+# device tests. `--ui=record` reruns the tests against the prebuilt emulator,
+# hashes the screens shown, and merges those hashes into fixtures.json (other
+# models/tests keep their entries).
+#
+# Scoped to device_tests/ckb/ ON PURPOSE: recording the whole suite on a local
+# emulator that drifts from CI would overwrite unrelated tests' entries with
+# wrong local hashes. Pass a narrower target as the 2nd arg to limit further,
+# e.g. `./ckb_firmware_tool.sh 7 device_tests/ckb/test_sign_tx.py`.
+#
+# Note: if any selected test FAILS, the framework disables recording entirely,
+# so fixtures.json is left untouched until the failure is fixed.
+cmd_update_fixtures() {
+    require_paths
+    local target="${1:-device_tests/ckb/}"
+    local emu="$FIRMWARE_LOCAL/core/build/unix/trezor-emu-core"
+
+    [[ -x "$emu" ]] \
+        || { err "emulator not built: $emu — run build-unix (option 1) first"; exit 1; }
+
+    case "$target" in
+        *ckb*) ;;
+        *) warn "Recording '$target' (not ckb-only): on a drifting local emulator this can overwrite other tests' fixtures with wrong hashes." ;;
+    esac
+
+    step "Record UI fixtures for: $target"
+    cd "$FIRMWARE_LOCAL"
+    [[ -f .venv/bin/activate ]] \
+        || { err ".venv not found — run build-unix first"; exit 1; }
+    # shellcheck disable=SC1091
+    source .venv/bin/activate
+    cd tests
+    # --control-emulators lets pytest own the emulator lifecycle and REQUIRES
+    # -n>=1; -n1 keeps the recording deterministic.
+    local rc=0
+    python -m pytest "$target" \
+        --control-emulators --model core -n1 --ui=record -p no:cacheprovider || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        warn "pytest exited $rc — if a test FAILED, recording was skipped (framework disables record on failure); check the output above."
+    fi
+
+    cd "$FIRMWARE_LOCAL"
+    if git diff --quiet -- tests/ui_tests/fixtures.json; then
+        warn "fixtures.json unchanged (already up to date, or recording was skipped)."
+    else
+        step "Changes to fixtures.json:"
+        git --no-pager diff -- tests/ui_tests/fixtures.json || true
+        ok "fixtures recorded — review the diff, then commit tests/ui_tests/fixtures.json"
+    fi
+}
+
 # ============================================================
 # Menu
 # ============================================================
@@ -165,12 +216,14 @@ show_menu() {
     log "  ${c_green}4${c_off})  flash            ${c_dim}— trezorctl firmware-update (confirms)${c_off}"
     log "  ${c_green}5${c_off})  make-protobuf    ${c_dim}— regenerate protobuf via Trezor nix-shell${c_off}"
     log "  ${c_green}6${c_off})  unlock-help      ${c_dim}— how to unlock bootloader (instructions only)${c_off}"
+    log "  ${c_green}7${c_off})  update-fixtures  ${c_dim}— record CKB UI fixtures into fixtures.json${c_off}"
     log "  ${c_green}0${c_off})  exit"
     log ""
 }
 
 run_choice() {
     local choice="$1"
+    shift || true
     case "$choice" in
         1) cmd_build_unix ;;
         2) cmd_run_emulator ;;
@@ -178,6 +231,7 @@ run_choice() {
         4) cmd_flash ;;
         5) cmd_make_protobuf ;;
         6) cmd_unlock_bootloader_help ;;
+        7) cmd_update_fixtures "$@" ;;
         0|q|quit|exit) return 1 ;;
         '') ;;
         *) err "invalid choice: $choice" ;;
@@ -190,9 +244,10 @@ run_choice() {
 # ============================================================
 
 main() {
-    # Non-interactive: ./ckb_firmware_tool.sh 1   →  run option 1 once
+    # Non-interactive: ./ckb_firmware_tool.sh 1            →  run option 1 once
+    #                  ./ckb_firmware_tool.sh 7 <target>  →  record fixtures for <target>
     if [[ $# -gt 0 ]]; then
-        run_choice "$1" || exit 0
+        run_choice "$@" || exit 0
         exit 0
     fi
 
