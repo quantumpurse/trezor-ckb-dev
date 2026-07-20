@@ -222,6 +222,93 @@ cmd_run_desktop() {
     exec yarn suite:dev:desktop
 }
 
+# Production build for a selected platform. Commands mirror the official
+# instructions in README.md, packages/suite-desktop/README.md and
+# suite-native/app/README.md.
+cmd_build_suite() {
+    require_paths
+
+    local platform prebuild workdir apk
+    local -a cmd
+    while true; do
+        log ""
+        log "${c_green}Build Suite — select platform${c_off}"
+        log "  ${c_green}1${c_off})  web            ${c_dim}— yarn suite:build:web${c_off}"
+        log "  ${c_green}2${c_off})  desktop linux  ${c_dim}— yarn workspace @trezor/suite-desktop build:linux${c_off}"
+        log "  ${c_green}3${c_off})  desktop macOS  ${c_dim}— yarn workspace @trezor/suite-desktop build:mac (macOS host only)${c_off}"
+        log "  ${c_green}4${c_off})  desktop win    ${c_dim}— yarn workspace @trezor/suite-desktop build:win (Windows host only)${c_off}"
+        log "  ${c_green}5${c_off})  mobile android ${c_dim}— yarn native:prebuild && gradlew assembleRelease (standalone APK)${c_off}"
+        log "  ${c_green}6${c_off})  mobile iOS     ${c_dim}— yarn native:prebuild && yarn native:ios --configuration Release (macOS host only)${c_off}"
+        log "  ${c_green}0${c_off})  back"
+        log ""
+        read -r -p "Select platform: " platform
+
+        prebuild=""
+        workdir="$SUITE_ROOT"
+        case "$platform" in
+            1) cmd=(yarn suite:build:web) ;;
+            2) cmd=(yarn workspace @trezor/suite-desktop build:linux) ;;
+            3) cmd=(yarn workspace @trezor/suite-desktop build:mac)
+               [[ "$(uname -s)" == Darwin ]] || warn "README documents build:mac on a macOS host" ;;
+            4) cmd=(yarn workspace @trezor/suite-desktop build:win)
+               [[ "$(uname -s)" == MINGW* || "$(uname -s)" == MSYS* ]] || warn "README documents build:win on a Windows host" ;;
+            5) cmd=(env SENTRY_DISABLE_AUTO_UPLOAD=true ./gradlew assembleRelease)
+               prebuild=1
+               workdir="$SUITE_ROOT/suite-native/app/android"
+               # Release bundling runs with NODE_ENV=production and reads
+               # .env.production, which the repo doesn't ship.
+               if [[ ! -f "$SUITE_ROOT/suite-native/app/.env.production" ]]; then
+                   cp "$SUITE_ROOT/suite-native/app/.env.development" \
+                      "$SUITE_ROOT/suite-native/app/.env.production"
+                   warn "Copied .env.development → .env.production for the release JS bundle"
+               fi ;;
+            6) cmd=(yarn native:ios --configuration Release)
+               prebuild=1
+               [[ "$(uname -s)" == Darwin ]] || warn "iOS build requires a macOS host with Xcode" ;;
+            0|'') return 0 ;;
+            *) err "invalid choice: $platform"; continue ;;
+        esac
+
+        step "yarn (install deps)"
+        ( cd "$SUITE_ROOT" && yarn )
+
+        if [[ -n "$prebuild" ]]; then
+            step "yarn native:prebuild"
+            ( cd "$SUITE_ROOT" && yarn native:prebuild )
+        fi
+
+        step "${cmd[*]}"
+        ( cd "$workdir" && "${cmd[@]}" )
+
+        case "$platform" in
+            1) ok "Web build output: $SUITE_ROOT/packages/suite-web/build" ;;
+            2)
+                local appimage
+                appimage=$(compgen -G "$SUITE_ROOT/packages/suite-desktop/build-electron/Trezor-Suite*.AppImage" | head -n 1 || true)
+                if [[ -n "$appimage" ]]; then
+                    chmod u+x "$appimage"
+                    ok "AppImage ready (chmod u+x applied): $appimage"
+                    warn "On Debian/CentOS you might need to run it with --no-sandbox"
+                else
+                    warn "AppImage not found in packages/suite-desktop/build-electron"
+                fi
+                ;;
+            3|4) ok "Build output: $SUITE_ROOT/packages/suite-desktop/build-electron" ;;
+            5)
+                apk="$SUITE_ROOT/suite-native/app/android/app/build/outputs/apk/release/app-release.apk"
+                if [[ -f "$apk" ]]; then
+                    ok "Standalone APK ready: $apk"
+                    log "${c_dim}Install: adb install \"$apk\" — debug-keystore signed, personal testing only${c_off}"
+                else
+                    err "APK not found at $apk — check the gradle output above"
+                fi
+                ;;
+            *) ok "Release app installed to the iOS Simulator/device" ;;
+        esac
+        return 0
+    done
+}
+
 # ============================================================
 # Menu
 # ============================================================
@@ -234,6 +321,7 @@ show_menu() {
     log "  ${c_green}1${c_off})  sync-proto    ${c_dim}— copy .proto from firmware → suite${c_off}"
     log "  ${c_green}2${c_off})  build-proto   ${c_dim}— run vendor pipeline to generate bindings${c_off}"
     log "  ${c_green}3${c_off})  run-desktop   ${c_dim}— yarn && yarn suite:dev:desktop${c_off}"
+    log "  ${c_green}4${c_off})  build-suite   ${c_dim}— production build (web / linux / mac / win / android / ios)${c_off}"
     log "  ${c_green}0${c_off})  exit"
     log ""
 }
@@ -244,6 +332,7 @@ run_choice() {
         1) cmd_sync_proto ;;
         2) cmd_build_proto ;;
         3) cmd_run_desktop ;;
+        4) cmd_build_suite ;;
         0|q|quit|exit) return 1 ;;
         '') ;;
         *) err "invalid choice: $choice" ;;
